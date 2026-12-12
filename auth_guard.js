@@ -110,17 +110,19 @@
       };
     }
 
-    if (!isSchoolDomain(email)) {
-      return {
-        authorized: false,
-        isAdmin: false,
-        reason: "wrong_domain",
-        email
-      };
-    }
+    const schoolDomain = isSchoolDomain(email);
 
     try {
       const res = await authFetchFirestore(`idiom_whitelist/${encodeURIComponent(email)}`, { method: "GET" });
+      // 非學校帳號 (例如 Gmail)：只有老師親自加入白名單的才可登入
+      if (!schoolDomain && !res.ok) {
+        return {
+          authorized: false,
+          isAdmin: false,
+          reason: "wrong_domain",
+          email
+        };
+      }
       if (res.ok) {
         const doc = await res.json();
         const f = doc.fields || {};

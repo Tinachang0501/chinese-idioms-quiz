@@ -729,6 +729,7 @@
       if (!prog.learned) prog.learned = {};
       if (!prog.quizWrong) prog.quizWrong = {};
       if (!prog.pendingWeak) prog.pendingWeak = {};
+      if (!prog.quizWrongArchive) prog.quizWrongArchive = {};
       return prog;
     }
     let _quizSyncTimer = null;
@@ -755,6 +756,8 @@
         weakIdiomsJSON: { stringValue: JSON.stringify(prog.weakness || {}) },
         quizWrongJSON: { stringValue: JSON.stringify(prog.quizWrong || {}) },
         quizWrongCount: { integerValue: String(Object.keys(prog.quizWrong || {}).length) },
+        quizWrongArchiveJSON: { stringValue: JSON.stringify(prog.quizWrongArchive || {}) },
+        quizMasteredCount: { integerValue: String(Object.keys(prog.quizWrongArchive || {}).length) },
         pendingWeakJSON: { stringValue: JSON.stringify(prog.pendingWeak || {}) },
         lastActive: { timestampValue: new Date().toISOString() }
       };
@@ -776,10 +779,8 @@
         const f = (await res.json()).fields || {};
         const prog = loadQuizProgress(stu);
         const qw = JSON.parse(f.quizWrongJSON?.stringValue || "{}");
-        Object.keys(qw).forEach(k => {
-          const a = prog.quizWrong[k], b = qw[k];
-          if (!a || (b.lastTime || "") > (a.lastTime || "")) prog.quizWrong[k] = b;
-        });
+        const qa = JSON.parse(f.quizWrongArchiveJSON?.stringValue || "{}");
+        mergeWrongBook(prog, qw, qa);
         const cw = JSON.parse(f.weakIdiomsJSON?.stringValue || "{}");
         Object.keys(cw).forEach(k => { if (!prog.weakness[k]) prog.weakness[k] = cw[k]; });
         try {
@@ -790,6 +791,31 @@
         quizCloudMerged = true;
         refreshMyWrongCount();
       } catch (e) {}
+    }
+
+    // 合併兩邊的錯題本：每一題以「最後發生的事」為準 (答錯/答對 vs 已畢業)，永不無故消失
+    function mergeWrongBook(prog, cloudActive, cloudArchive) {
+      const keys = new Set([...Object.keys(prog.quizWrong), ...Object.keys(prog.quizWrongArchive), ...Object.keys(cloudActive || {}), ...Object.keys(cloudArchive || {})]);
+      keys.forEach(k => {
+        const c = [];
+        if (prog.quizWrong[k]) c.push({ t: prog.quizWrong[k].lastTime || "", kind: "a", v: prog.quizWrong[k] });
+        if (cloudActive && cloudActive[k]) c.push({ t: cloudActive[k].lastTime || "", kind: "a", v: cloudActive[k] });
+        if (prog.quizWrongArchive[k]) c.push({ t: prog.quizWrongArchive[k].archivedAt || "", kind: "x", v: prog.quizWrongArchive[k] });
+        if (cloudArchive && cloudArchive[k]) c.push({ t: cloudArchive[k].archivedAt || "", kind: "x", v: cloudArchive[k] });
+        c.sort((p, q) => (q.t > p.t ? 1 : q.t < p.t ? -1 : 0));
+        const best = c[0];
+        if (best.kind === "a") { prog.quizWrong[k] = best.v; delete prog.quizWrongArchive[k]; }
+        else { prog.quizWrongArchive[k] = best.v; delete prog.quizWrong[k]; }
+      });
+    }
+    function taipeiDay(d = new Date()) {
+      return d.toLocaleDateString("sv-SE", { timeZone: "Asia/Taipei" }); // YYYY-MM-DD
+    }
+    function graduateWrong(prog, key, reason) {
+      const w = prog.quizWrong[key];
+      if (!w) return;
+      prog.quizWrongArchive[key] = { ...w, archivedAt: new Date().toISOString(), reason };
+      delete prog.quizWrong[key];
     }
 
     function questionKey(q, setKey) {
@@ -805,7 +831,7 @@
           .forEach(w => {
             const src = getQuestions(w.set) || [];
             const q = src.find(x => String(x.id) === String(w.qid));
-            if (q) list.push({ ...q, origSet: w.set, origId: q.id, id: list.length + 1, wrongCount: w.wrongCount || 1, rightStreak: w.rightStreak || 0 });
+            if (q) list.push({ ...q, origSet: w.set, origId: q.id, id: list.length + 1, wrongCount: w.wrongCount || 1, dayStreak: w.dayStreak || 0 });
           });
       }
       all_sets_data.mywrong = list;
@@ -817,6 +843,10 @@
     }
     function refreshMyWrongCount() {
       const n = myWrongCount();
+      const stu0 = getQuizStudent();
+      const done = stu0 ? Object.keys(loadQuizProgress(stu0).quizWrongArchive).length : 0;
+      const tip = document.getElementById("btnMyWrongBook");
+      if (tip) tip.title = `錯題本目前 ${n} 題，已畢業 ${done} 題（紀錄會一直保留）`;
       const opt = document.querySelector('#setSelectDropdown option[value="mywrong"]');
       if (opt) opt.innerText = `📝 我的錯題本 (${n} 題)`;
       const mb = document.getElementById("modalSetBtn_mywrong");
@@ -825,7 +855,10 @@
       if (badge) badge.innerText = n;
     }
 
-    // 揭曉答案時記錄對錯：答錯加入錯題卷；錯題連續答對 2 次即移出
+    // 揭曉答案時記錄對錯：
+    //  答錯 → 收進錯題本 (已畢業的題目又答錯，會自動回到錯題本)
+    //  錯題要在「不同的三天」連續答對才會自動畢業；或學生自己按「我確定會了」並再次確認
+    //  錯題紀錄永久保留，不會因為時間過去而消失
     let answerRecordedFor = null;
     function recordQuizAnswer(q) {
       if (selectedOptionIndex === null || selectedOptionIndex === undefined) return;
@@ -839,34 +872,53 @@
       const [setK, qid] = key.split("|");
       const now = new Date().toISOString();
       if (!ok) {
-        const old = prog.quizWrong[key];
+        const back = prog.quizWrongArchive[key];
+        const old = prog.quizWrong[key] || back;
+        if (back) delete prog.quizWrongArchive[key];
         prog.quizWrong[key] = {
           set: /^\d+$/.test(setK) ? parseInt(setK, 10) : setK, qid: parseInt(qid, 10),
           idiom: q.idiom || "", code: q.code || "",
-          wrongCount: (old?.wrongCount || 0) + 1, rightStreak: 0,
-          firstTime: old?.firstTime || now, lastTime: now, lastRight: old?.lastRight || ""
+          wrongCount: (old?.wrongCount || 0) + 1, dayStreak: 0, lastRightDay: "",
+          firstTime: old?.firstTime || now, lastWrong: now, lastTime: now
         };
-        showQuizToast(old ? `📝 這題又錯了（第 ${prog.quizWrong[key].wrongCount} 次），已留在錯題本` : `📝 答錯的題目已自動收進「我的錯題本」`);
+        showQuizToast(back ? `📝 這題之前畢業過，又答錯了，已放回錯題本` :
+          old ? `📝 這題又錯了（第 ${prog.quizWrong[key].wrongCount} 次），已留在錯題本` : `📝 答錯的題目已自動收進「我的錯題本」`);
       } else if (prog.quizWrong[key]) {
         const w = prog.quizWrong[key];
-        // 兩次答對要間隔 10 分鐘以上才算，避免剛看完答案馬上再按一次就「刷」掉
-        const gapOk = !w.lastRight || (Date.now() - new Date(w.lastRight).getTime()) > 10 * 60 * 1000;
-        if (!gapOk) {
-          showQuizToast("👍 答對了！隔 10 分鐘以上再答對一次，才算真正熟練");
+        const today = taipeiDay();
+        if (w.lastRightDay === today) {
+          showQuizToast(`👍 答對了！今天已經記錄過，明天再答對才會累計（目前 ${w.dayStreak || 0}/3 天）`);
           return;
         }
-        w.rightStreak = (w.rightStreak || 0) + 1; w.lastRight = now; w.lastTime = now;
-        if (w.rightStreak >= 2) {
-          delete prog.quizWrong[key];
-          showQuizToast(`🎉 這題已經連續答對 2 次，從錯題本畢業！`);
+        w.dayStreak = (w.dayStreak || 0) + 1; w.lastRightDay = today; w.lastTime = now;
+        if (w.dayStreak >= 3) {
+          graduateWrong(prog, key, "三天連續答對");
+          showQuizToast(`🎉 這題已經在不同的三天連續答對，從錯題本畢業！`);
         } else {
-          showQuizToast(`👍 答對了！隔一段時間再答對 1 次，就能從錯題本畢業`);
+          showQuizToast(`👍 答對了！已累計 ${w.dayStreak}/3 天，再換 ${3 - w.dayStreak} 天答對就能畢業`);
         }
       } else {
         return;
       }
       saveQuizProgress(stu, prog);
       refreshMyWrongCount();
+    }
+
+    // 學生自己確認「絕對會了」才可手動移出錯題本
+    function confirmMasteredFromQuiz() {
+      const q = getQuestions()[currentQIndex];
+      const stu = getQuizStudent();
+      if (!q || !stu) return;
+      const key = questionKey(q, currentSet);
+      const prog = loadQuizProgress(stu);
+      const w = prog.quizWrong[key];
+      if (!w) return;
+      if (!confirm(`確定已經「絕對會了」這一題【${q.idiom}】嗎？\n\n移出後不會再出現在錯題本。\n（之後如果又答錯，會自動回到錯題本）\n\n還不確定的話請按「取消」。`)) return;
+      graduateWrong(prog, key, "學生自行確認");
+      saveQuizProgress(stu, prog);
+      refreshMyWrongCount();
+      renderExtraActions(q);
+      showQuizToast(`✅ 已把【${q.idiom}】這題移出錯題本`);
     }
 
     // 學生登入自己練習時，點選選項就立即批改；老師投影時保留「先選、再按揭曉」
@@ -893,6 +945,7 @@
       const id = cardIdOf(q);
       const now = new Date().toISOString();
       if (isWeakIdiom(q)) {
+        if (!confirm(`確定已經完全會了【${q.idiom}】，要移出閃卡的「不熟悉成語」嗎？\n還不確定的話請按「取消」。`)) return;
         if (id) delete prog.weakness[id]; else delete prog.pendingWeak[q.idiom];
         showQuizToast(`已將【${q.idiom}】移出閃卡「不熟悉成語」`);
       } else {
@@ -914,7 +967,10 @@
       const id = cardIdOf(q);
       const link = id ? `flashcards.html?card=${id}` : `flashcards.html?q=${encodeURIComponent(q.idiom.split(/[、，]/)[0])}`;
       const weak = isWeakIdiom(q);
-      box.innerHTML = `
+      const stuX = getQuizStudent();
+      const inBook = stuX && loadQuizProgress(stuX).quizWrong[questionKey(q, currentSet)];
+      const masterBtn = inBook ? `<button class="btn" style="border-color:#16a34a; color:#15803d;" onclick="confirmMasteredFromQuiz()">✅ 我確定會了，移出錯題本</button>` : "";
+      box.innerHTML = masterBtn + `
         <button class="btn ${weak ? "" : "btn-warning"}" onclick="toggleWeakFromQuiz()">${weak ? "✅ 已在閃卡不熟悉成語（點此移出）" : "⭐ 加入閃卡「不熟悉成語」"}</button>
         <a class="btn" href="${link}" target="_blank" rel="noopener">📇 打開【${q.idiom}】閃卡看解釋</a>`;
     }
@@ -967,7 +1023,7 @@
       btnWrong.id = "modalSetBtn_mywrong";
       btnWrong.style.gridColumn = "1 / -1";
       btnWrong.style.borderColor = "#7c3aed";
-      btnWrong.innerHTML = `<strong>📝 我的錯題本 (${myWrongCount()} 題)</strong><div style="font-size:0.85rem; opacity:0.85;">自動收集你答錯的題目；同一題隔一段時間連續答對 2 次就會畢業</div>`;
+      btnWrong.innerHTML = `<strong>📝 我的錯題本 (${myWrongCount()} 題)</strong><div style="font-size:0.85rem; opacity:0.85;">自動收集你答錯的題目；同一題在不同的三天連續答對，或自己確認會了，才會移出；紀錄永久保留</div>`;
       btnWrong.onclick = () => { selectSet('mywrong'); closeSetModal(); };
       modalGrid.appendChild(btnWrong);
 
@@ -1159,7 +1215,7 @@
         document.getElementById("projQBadge").innerText = `🎯 歷屆真題 第 ${idx + 1} / ${totalQs} 題`;
         document.getElementById("projIdiomBadge").innerText = `真題出處：${q.year}`;
       } else if (currentSet === "mywrong") {
-        document.getElementById("projQBadge").innerText = `📝 錯題 第 ${idx + 1} / ${totalQs} 題（原${setLabel(q.origSet)} 第 ${q.origId} 題・錯 ${q.wrongCount} 次・已答對 ${q.rightStreak || 0}/2）`;
+        document.getElementById("projQBadge").innerText = `📝 錯題 第 ${idx + 1} / ${totalQs} 題（原${setLabel(q.origSet)} 第 ${q.origId} 題・錯 ${q.wrongCount} 次・已連續答對 ${q.dayStreak || 0}/3 天）`;
         document.getElementById("projIdiomBadge").innerText = `出處年份：${q.year}`;
       } else if (typeof currentSet === "string") {
         document.getElementById("projQBadge").innerText = `📚 補充卷${currentSet.slice(4)} 第 ${q.id} / ${totalQs} 題${q.cat ? "・" + q.cat : ""}`;

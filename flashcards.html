@@ -1218,14 +1218,7 @@
         const cw = JSON.parse(f.weakIdiomsJSON?.stringValue || "{}");
         Object.keys(cw).forEach(k => { if (!studentProgress.weakness[k]) studentProgress.weakness[k] = cw[k]; });
       } catch (e) {}
-      try {
-        const qw = JSON.parse(f.quizWrongJSON?.stringValue || "{}");
-        studentProgress.quizWrong = studentProgress.quizWrong || {};
-        Object.keys(qw).forEach(k => {
-          const a = studentProgress.quizWrong[k], b = qw[k];
-          if (!a || (b.lastTime || "") > (a.lastTime || "")) studentProgress.quizWrong[k] = b;
-        });
-      } catch (e) {}
+      // 錯題本 (quizWrong) 由練習題頁自己管理與同步，閃卡頁不動它
       try {
         const pw = JSON.parse(f.pendingWeakJSON?.stringValue || "{}");
         studentProgress.pendingWeak = Object.assign({}, pw, studentProgress.pendingWeak || {});
@@ -1233,6 +1226,8 @@
     }
 
     // 練習題頁以「成語名稱」加入的不熟悉成語，在此對應到閃卡編號
+    const fcResolvedPending = new Set();
+    const fcRemovedWeak = new Set();
     function resolvePendingWeak() {
       const pend = studentProgress.pendingWeak || {};
       const names = Object.keys(pend);
@@ -1248,6 +1243,7 @@
           }
           if (studentProgress.learned) delete studentProgress.learned[card.id];
           delete pend[name];
+          fcResolvedPending.add(name);
         }
       });
       studentProgress.pendingWeak = pend;
@@ -1568,8 +1564,24 @@
       checkWeaknessBanner();
     }
 
+    const fcPageLoadedAt = new Date().toISOString();
     function saveStudentProgress(triggerCloudSync = true) {
       const key = getStorageKey();
+      // 練習題頁可能同時開著：保留它寫入的錯題本與新加入的不熟悉成語，不用舊資料蓋掉
+      try {
+        const disk = JSON.parse(localStorage.getItem(key) || "null");
+        if (disk) {
+          if (disk.quizWrong) studentProgress.quizWrong = disk.quizWrong;
+          if (disk.quizWrongArchive) studentProgress.quizWrongArchive = disk.quizWrongArchive;
+          Object.keys(disk.weakness || {}).forEach(k => {
+            const w = disk.weakness[k];
+            if (!studentProgress.weakness[k] && !fcRemovedWeak.has(String(k)) && (w.lastTime || "") > fcPageLoadedAt) studentProgress.weakness[k] = w;
+          });
+          Object.keys(disk.pendingWeak || {}).forEach(n => {
+            if (!fcResolvedPending.has(n)) { studentProgress.pendingWeak = studentProgress.pendingWeak || {}; studentProgress.pendingWeak[n] = disk.pendingWeak[n]; }
+          });
+        }
+      } catch (e) {}
       localStorage.setItem(key, JSON.stringify(studentProgress));
       updateStudentBarStats();
       checkWeaknessBanner();
@@ -1623,8 +1635,6 @@
           lastRange: { stringValue: currentRangeVal || "all" },
           progressSummary: { stringValue: progSummary },
           rangeProgressJSON: { stringValue: JSON.stringify(studentProgress.rangeProgress || {}) },
-          quizWrongJSON: { stringValue: JSON.stringify(studentProgress.quizWrong || {}) },
-          quizWrongCount: { integerValue: Object.keys(studentProgress.quizWrong || {}).length.toString() },
           pendingWeakJSON: { stringValue: JSON.stringify(studentProgress.pendingWeak || {}) }
         }
       };
@@ -1655,7 +1665,9 @@
       const isAlreadyWeak = !!studentProgress.weakness[c.id];
 
       if (isAlreadyWeak) {
+        if (!confirm(`確定已經完全會了【${c.idiom}】嗎？\n\n移出後就不會出現在「錯題弱點強化庫」。\n還不確定的話請按「取消」，繼續保留練習。`)) return;
         delete studentProgress.weakness[c.id];
+        fcRemovedWeak.add(String(c.id));
         showToast(`已將【${c.idiom}】移出待加強庫`, "ℹ️");
       } else {
         if (studentProgress.learned[c.id]) {
@@ -1695,10 +1707,12 @@
         delete studentProgress.learned[c.id];
         showToast(`已取消【${c.idiom}】的掌握標記`, "ℹ️");
       } else {
-        studentProgress.learned[c.id] = true;
         if (studentProgress.weakness[c.id]) {
+          if (!confirm(`【${c.idiom}】目前在「錯題弱點強化庫」裡。\n\n確定已經完全會了，要標記為已學會並移出強化庫嗎？\n還不確定的話請按「取消」。`)) return;
           delete studentProgress.weakness[c.id];
+          fcRemovedWeak.add(String(c.id));
         }
+        studentProgress.learned[c.id] = true;
         showToast(`🎉 恭喜掌握【${c.idiom}】！`, "✅");
       }
 
